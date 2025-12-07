@@ -6,6 +6,7 @@ import re
 from typing import List, Dict, Optional
 from perforce_client import PerforceChange, PerforceClient
 from jira_client import JiraClient
+from advanced_code_analyzer import AdvancedCodeAnalyzer
 
 
 class ChangeAnalyzer:
@@ -274,6 +275,113 @@ class ChangeAnalyzer:
         all_matches = list(set(matches1 + matches2))
         return all_matches
     
+    def _extract_jira_context(self, jira_info: Dict = None) -> Dict:
+        """
+        Extract and structure Jira context from issue information.
+        
+        Args:
+            jira_info: Dictionary of Jira issue information keyed by issue key
+            
+        Returns:
+            Dictionary with structured context:
+            - combined_text: All summaries and descriptions combined
+            - summaries: List of all summaries
+            - descriptions: List of all cleaned descriptions
+            - issue_types: List of issue types
+            - priorities: List of priorities
+            - keywords: Extracted keywords from all issues
+        """
+        if not jira_info:
+            return {
+                'combined_text': '',
+                'summaries': [],
+                'descriptions': [],
+                'issue_types': [],
+                'priorities': [],
+                'keywords': set()
+            }
+        
+        summaries = []
+        descriptions = []
+        issue_types = []
+        priorities = []
+        keywords = set()
+        
+        for issue_key, info in jira_info.items():
+            # Extract summary
+            summary = info.get('summary', '') or ''
+            if summary:
+                summaries.append(summary)
+                # Extract keywords from summary (words longer than 3 chars)
+                words = re.findall(r'\b\w{4,}\b', summary.lower())
+                keywords.update(words)
+            
+            # Extract and clean description
+            description = info.get('description', '') or ''
+            if description:
+                # Clean HTML tags
+                description = re.sub(r'<[^>]+>', '', str(description))
+                # Clean Jira markup
+                description = re.sub(r'\{[^}]+\}', '', description)
+                # Remove extra whitespace
+                description = re.sub(r'\s+', ' ', description).strip()
+                if description:
+                    descriptions.append(description)
+                    # Extract keywords from description
+                    words = re.findall(r'\b\w{4,}\b', description.lower())
+                    keywords.update(words)
+            
+            # Extract issue type
+            issue_type = info.get('issue_type', '') or ''
+            if issue_type:
+                issue_types.append(issue_type)
+            
+            # Extract priority
+            priority = info.get('priority', '') or ''
+            if priority:
+                priorities.append(priority)
+        
+        # Combine all text
+        all_text_parts = summaries + descriptions
+        combined_text = ' '.join(all_text_parts).lower()
+        
+        return {
+            'combined_text': combined_text,
+            'summaries': summaries,
+            'descriptions': descriptions,
+            'issue_types': issue_types,
+            'priorities': priorities,
+            'keywords': keywords,
+            'all_text': ' '.join([s.lower() for s in summaries] + [d.lower() for d in descriptions])
+        }
+    
+    def _check_jira_context_for_pattern(self, jira_context: Dict, patterns: List[str], require_all: bool = False) -> bool:
+        """
+        Check if Jira context contains specified patterns.
+        
+        Args:
+            jira_context: Structured Jira context from _extract_jira_context
+            patterns: List of patterns to search for (case-insensitive)
+            require_all: If True, all patterns must be found; if False, any pattern match is sufficient
+            
+        Returns:
+            True if pattern(s) found according to require_all logic
+        """
+        if not jira_context or not jira_context.get('all_text'):
+            return False
+        
+        text = jira_context['all_text']
+        found_patterns = []
+        
+        for pattern in patterns:
+            if re.search(pattern, text, re.IGNORECASE):
+                found_patterns.append(pattern)
+        
+        if require_all:
+            return len(found_patterns) == len(patterns)
+        else:
+            return len(found_patterns) > 0
+    
     def _analyze_code_context(self, diff: str, files: List) -> str:
         """
         Analyze code changes with deeper context understanding.
@@ -487,124 +595,158 @@ class ChangeAnalyzer:
         diff_lower = diff.lower()
         desc_lower = (description or "").lower()
         
-        # Extract Jira context
-        jira_summary = ""
-        jira_description = ""
-        issue_type = ""
-        if jira_info:
-            for issue_key, info in jira_info.items():
-                jira_summary = (info.get('summary', '') or '').lower()
-                jira_description = (info.get('description', '') or '').lower()
-                issue_type = info.get('issue_type', '').lower()
-                break
+        # Use structured Jira context extraction
+        jira_context = self._extract_jira_context(jira_info)
+        jira_text = jira_context.get('all_text', '')
         
-        # Combine context
-        all_context = f"{desc_lower} {jira_summary} {jira_description} {diff_lower}"
+        # Use advanced code analyzer to understand actual changes
+        advanced_analyzer = AdvancedCodeAnalyzer()
+        code_changes = advanced_analyzer.analyze_diff(diff)
         
-        # Collection time specific testing (based on Jira or code)
-        if ('collection time' in jira_summary or 'collection time' in jira_description or 
-            'collectiontime' in diff_lower or 'collection time' in desc_lower):
-            notes.append("- **Collection Time Column Testing**:")
-            
-            if 'invalid value' in jira_summary or 'invalid' in jira_description:
-                notes.append("  - Verify that 'Invalid value' no longer appears for orders with valid collection time data")
-                notes.append("  - Test with orders that have valid collection time - should display the actual time")
+        # Get behavioral changes to understand what actually changed
+        behavioral_changes = advanced_analyzer.detect_behavioral_changes(diff, files, description, jira_info)
+        
+        # Analyze what functions/files were actually changed
+        changed_functions = [c.element_name for c in code_changes if c.element_type == 'function' and c.change_type in ['added', 'modified']]
+        changed_files = [f.depot_path for f in files] if files else []
+        
+        # Generate testing recommendations based on actual behavioral changes
+        for aspect, before_behavior, after_behavior in behavioral_changes:
+            if 'Collection Time' in aspect:
+                notes.append("- **Collection Time Testing**:")
+                if 'Invalid value' in before_behavior or 'invalid' in before_behavior.lower():
+                    notes.append("  - Verify that 'Invalid value' no longer appears for orders with valid collection time data")
+                    notes.append("  - Test with orders that have valid collection time - should display the actual time")
                 notes.append("  - Test with orders that have empty/null collection time - should show appropriate message")
                 notes.append("  - Verify collection time column displays correctly in Orders list view")
                 notes.append("  - Test with different date/time formats to ensure proper parsing")
-            else:
-                notes.append("  - Verify collection time displays correctly in orders list")
-                notes.append("  - Test with various collection time values (valid dates, empty, null)")
-                notes.append("  - Validate collection time column formatting and sorting")
                 notes.append("  - Test edge cases: very old dates, future dates, timezone variations")
-        
-        # Validation logic testing
-        if ('isempty' in diff_lower and 'hasdate' in diff_lower) or 'validation' in all_context:
-            notes.append("- **Date/Time Validation Testing**:")
-            notes.append("  - Test with empty date/time fields - verify proper handling")
-            notes.append("  - Test with invalid date formats - ensure appropriate error handling")
-            notes.append("  - Test with valid dates - confirm correct validation and display")
-            notes.append("  - Verify that HasDate() validation works correctly for all date fields")
-            notes.append("  - Test boundary conditions: minimum date, maximum date, leap years")
-        
-        # Orders list display testing
-        if ('orders list' in jira_summary or 'order list' in jira_description or 
-            ('order' in diff_lower and 'list' in diff_lower)):
-            notes.append("- **Orders List Display Testing**:")
-            notes.append("  - Verify all columns in Orders list display correct values")
-            if 'collection time' in all_context:
-                notes.append("  - Specifically verify Collection Time column shows correct values")
-            notes.append("  - Test list with various order states (new, in-progress, completed)")
-            notes.append("  - Verify sorting functionality works correctly for all columns")
-            notes.append("  - Test filtering functionality and ensure filtered results are accurate")
-            notes.append("  - Test with large datasets to verify performance and correct display")
-        
-        # Filtering functionality testing
-        if ('filter' in diff_lower and ('user' in diff_lower or 'removed' in diff_lower)) or 'removed' in desc_lower:
-            notes.append("- **Filtering and Removal Testing**:")
-            notes.append("  - Verify that removed items no longer appear in lists/dropdowns")
-            notes.append("  - Test user-specific filtering - ensure users only see relevant items")
-            notes.append("  - Test removal functionality and verify items disappear immediately")
-            notes.append("  - Verify that shared items removed by one user don't affect other users")
-            notes.append("  - Test edge case: removing and re-adding items")
-        
-        # Sample description saving testing
-        if ('sample description' in jira_summary or 'sample description' in jira_description or 
-            ('sample' in diff_lower and 'description' in diff_lower)):
-            notes.append("- **Sample Description Saving Testing**:")
-            if 'save' in jira_summary or 'save' in jira_description or 'not saved' in jira_summary:
-                notes.append("  - Test adding sample description during collection and verify it is saved to the order")
-                notes.append("  - Test in automation environment - verify sample description persists correctly")
-                notes.append("  - Test in QA environment - verify sample description saves as expected")
+            
+            elif 'Date/Time Validation' in aspect or 'Validation' in aspect:
+                notes.append("- **Date/Time Validation Testing**:")
+                notes.append("  - Test with empty date/time fields - verify proper handling")
+                notes.append("  - Test with invalid date formats - ensure appropriate error handling")
+                notes.append("  - Test with valid dates - confirm correct validation and display")
+                if 'HasDate' in diff:
+                    notes.append("  - Verify that HasDate() validation works correctly for all date fields")
+                notes.append("  - Test boundary conditions: minimum date, maximum date, leap years")
+            
+            elif 'Sample Description' in aspect or 'Persistence' in aspect:
+                notes.append("- **Sample Description Saving Testing**:")
+                if 'not being saved' in before_behavior.lower() or 'not saved' in before_behavior.lower():
+                    notes.append("  - Test adding sample description during collection and verify it is saved to the order")
+                    notes.append("  - Test in automation environment - verify sample description persists correctly")
+                    notes.append("  - Test in QA environment - verify sample description saves as expected")
                 notes.append("  - Verify sample description appears correctly after saving (refresh page/order)")
                 notes.append("  - Test with various sample description lengths (short, long, special characters)")
                 notes.append("  - Test saving sample description multiple times - verify updates work correctly")
                 notes.append("  - Verify backend API returns status 200 and data is persisted to database")
-            else:
-                notes.append("  - Test sample description functionality during collection process")
-                notes.append("  - Verify sample description is saved and displayed correctly")
-                notes.append("  - Test with different environments (automation, QA, production)")
+            
+            elif 'Filtering' in aspect or 'Removed Items' in aspect:
+                notes.append("- **Filtering and Removal Testing**:")
+                notes.append("  - Verify that removed items no longer appear in lists/dropdowns")
+                notes.append("  - Test user-specific filtering - ensure users only see relevant items")
+                notes.append("  - Test removal functionality and verify items disappear immediately")
+                notes.append("  - Verify that shared items removed by one user don't affect other users")
+                notes.append("  - Test edge case: removing and re-adding items")
+            
+            elif 'Orders List' in aspect:
+                notes.append("- **Orders List Display Testing**:")
+                notes.append("  - Verify all columns in Orders list display correct values")
+                if 'collection time' in jira_text or 'collectiontime' in diff_lower:
+                    notes.append("  - Specifically verify Collection Time column shows correct values")
+                notes.append("  - Test list with various order states (new, in-progress, completed)")
+                notes.append("  - Verify sorting functionality works correctly for all columns")
+                notes.append("  - Test filtering functionality and ensure filtered results are accurate")
+                notes.append("  - Test with large datasets to verify performance and correct display")
         
-        # Collection & Sample reception testing
-        if ('collection' in jira_summary and 'sample' in jira_summary) or ('collection' in jira_description and 'sample' in jira_description):
-            notes.append("- **Collection & Sample Reception Testing**:")
-            notes.append("  - Test the complete flow: login to labos, go to collection, load patient with uncollected orders")
-            notes.append("  - Test adding sample description and clicking save (V button)")
-            notes.append("  - Verify sample description is saved to the order after clicking save")
-            notes.append("  - Test with patient ID 317135680 (or similar) with uncollected orders")
-            notes.append("  - Verify the fix works in automation environment where the issue was reported")
-            notes.append("  - Test that the issue does not occur in QA environment (should work as expected)")
+        # Generate testing based on actual code changes detected
+        if changed_functions:
+            notes.append("- **Function-Specific Testing**:")
+            for func_name in changed_functions[:5]:  # Limit to top 5
+                notes.append(f"  - Test {func_name}() function with various input scenarios")
+                notes.append(f"  - Verify {func_name}() handles edge cases and error conditions")
+            if len(changed_functions) > 5:
+                notes.append(f"  - Test {len(changed_functions) - 5} additional modified functions")
         
-        # Dashboard-related testing (if applicable)
-        if 'dashboard' in all_context:
-            notes.append("- **Dashboard Management Testing**:")
-            if 'inuse' in diff_lower or 'in use' in desc_lower:
-                notes.append("  - Test filtering dashboards by 'In Use' status")
-                notes.append("  - Verify only active dashboards appear when filtered")
-            if 'remove' in desc_lower or 'removed' in diff_lower:
-                notes.append("  - Test removing shared dashboards")
-                notes.append("  - Verify removed dashboards disappear from dropdown lists")
-                notes.append("  - Test that removal is user-specific and doesn't affect other users")
+        # Check for specific code patterns that need testing
+        if re.search(r'-\s*.*\.IsEmpty\(\)|-\s*.*IsEmpty\(', diff) and re.search(r'\+\s*.*\.HasDate\(\)|\+\s*.*HasDate\(', diff):
+            if not any('Date/Time Validation' in note for note in notes):
+                notes.append("- **Date/Time Validation Testing**:")
+                notes.append("  - Test that IsEmpty() checks were replaced with HasDate() validation")
+                notes.append("  - Verify HasDate() correctly identifies valid date values")
+                notes.append("  - Test with empty, null, and invalid date values")
         
-        # Function parameter changes testing
+        if re.search(r'\+\s*.*\.Save\(\)|\+\s*.*\.Store\(\)|\+\s*.*\.Persist\(\)', diff, re.IGNORECASE):
+            if not any('Sample Description' in note or 'Persistence' in note for note in notes):
+                notes.append("- **Data Persistence Testing**:")
+                notes.append("  - Verify data is properly saved when Save/Store/Persist is called")
+                notes.append("  - Test data persistence across page refreshes and sessions")
+                notes.append("  - Verify data integrity after save operations")
+        
         if re.search(r'(\+\s*.*\([^)]*inuse|inuse\s*[,)])', diff, re.IGNORECASE):
-            notes.append("- **Filtering Parameter Testing**:")
-            notes.append("  - Test functions with inUse=true parameter - verify correct filtering")
-            notes.append("  - Test functions with inUse=false parameter - verify all items shown")
-            notes.append("  - Verify backward compatibility if parameter is optional")
+            if not any('Filtering' in note for note in notes):
+                notes.append("- **Filtering Parameter Testing**:")
+                notes.append("  - Test functions with inUse=true parameter - verify correct filtering")
+                notes.append("  - Test functions with inUse=false parameter - verify all items shown")
+                notes.append("  - Verify backward compatibility if parameter is optional")
         
-        # General regression testing
+        # Use Jira context for additional testing recommendations
+        if jira_text:
+            # Collection time specific testing from Jira
+            if self._check_jira_context_for_pattern(jira_context, ['collection time', 'collectiontime']):
+                if not any('Collection Time' in note for note in notes):
+                    notes.append("- **Collection Time Column Testing**:")
+                    if self._check_jira_context_for_pattern(jira_context, ['invalid value', 'invalid']):
+                        notes.append("  - Verify that 'Invalid value' no longer appears for orders with valid collection time data")
+                    notes.append("  - Test with orders that have valid collection time - should display the actual time")
+                    notes.append("  - Test with orders that have empty/null collection time - should show appropriate message")
+                    notes.append("  - Verify collection time column displays correctly in Orders list view")
+            
+            # Sample description from Jira
+            if self._check_jira_context_for_pattern(jira_context, ['sample description']):
+                if not any('Sample Description' in note for note in notes):
+                    notes.append("- **Sample Description Saving Testing**:")
+                    if self._check_jira_context_for_pattern(jira_context, ['save', 'not saved', 'saving']):
+                        notes.append("  - Test adding sample description during collection and verify it is saved to the order")
+                        notes.append("  - Test in automation environment - verify sample description persists correctly")
+                    notes.append("  - Verify sample description appears correctly after saving")
+                    notes.append("  - Test with various sample description lengths")
+        
+        # Generate regression testing based on actual changes
         if notes:
             notes.append("- **Regression Testing**:")
-            notes.append("  - Verify no regression in related features that use the modified code")
+            # Identify affected components from changed files
+            affected_components = []
+            for file_path in changed_files:
+                component = self._extract_component_name(file_path)
+                if component and component not in affected_components:
+                    affected_components.append(component)
+            
+            if affected_components:
+                notes.append(f"  - Test components that interact with: {', '.join(affected_components[:3])}")
+                if len(affected_components) > 3:
+                    notes.append(f"  - Test {len(affected_components) - 3} additional affected components")
+            
+            # Based on changed functions
+            if changed_functions:
+                notes.append(f"  - Verify no regression in features using: {', '.join(changed_functions[:3])}")
+            
+            # General regression
             notes.append("  - Test integration with other modules/components that interact with changed functionality")
             notes.append("  - Verify existing workflows continue to function correctly")
+            notes.append("  - Test related features that may be affected by these changes")
         
         # If no specific notes, provide context-aware general testing
         if not notes:
             notes.append("- **Functional Testing**:")
-            if jira_summary:
-                notes.append(f"  - Test the functionality described in Jira issue: {jira_summary[:100]}")
+            if jira_context.get('summaries'):
+                first_summary = jira_context['summaries'][0]
+                notes.append(f"  - Test the functionality described in Jira: {first_summary[:100]}")
+            elif description:
+                desc_clean = re.sub(r'IMA#\s*[A-Z]+-\d+\s*\[[^\]]+\]\s*', '', description).strip()
+                if desc_clean:
+                    notes.append(f"  - Test the functionality described: {desc_clean[:100]}")
             notes.append("  - Test the affected functionality with normal use cases")
             notes.append("  - Test edge cases and boundary conditions")
             notes.append("  - Verify error handling for invalid inputs")
@@ -815,152 +957,116 @@ class ChangeAnalyzer:
         if not diff:
             return behavioral_changes
         
+        # Initialize advanced analyzer
+        advanced_analyzer = AdvancedCodeAnalyzer()
+        
+        # Use advanced analysis first
+        advanced_changes = advanced_analyzer.detect_behavioral_changes(
+            diff, files, description, jira_info
+        )
+        behavioral_changes.extend(advanced_changes)
+        
+        # Keep existing Jira-based analysis for context
         diff_lower = diff.lower()
         desc_lower = (description or "").lower()
         
-        # Extract Jira context for better understanding
-        jira_summary = ""
-        jira_description = ""
-        if jira_info:
-            for issue_key, info in jira_info.items():
-                jira_summary = (info.get('summary', '') or '').lower()
-                jira_description = (info.get('description', '') or '').lower()
-                break  # Use first issue for context
+        # Extract structured Jira context
+        jira_context = self._extract_jira_context(jira_info)
+        jira_text = jira_context.get('all_text', '')
         
         # Combine all context
-        all_context = f"{desc_lower} {jira_summary} {jira_description} {diff_lower}"
+        all_context = f"{desc_lower} {jira_text} {diff_lower}"
         
-        # Analyze based on Jira issue context first
-        if jira_info:
-            for issue_key, info in jira_info.items():
-                summary = info.get('summary', '').lower()
-                issue_desc = str(info.get('description', '')).lower()
-                
-                # Collection time related issues
-                if 'collection time' in summary or 'collection time' in issue_desc or 'collectiontime' in diff_lower:
-                    if 'invalid value' in summary or 'invalid' in issue_desc:
+        # Analyze based on Jira issue context using structured extraction
+        if jira_info and jira_text:
+            # Collection time related issues
+            if self._check_jira_context_for_pattern(jira_context, ['collection time', 'collectiontime']) or 'collectiontime' in diff_lower:
+                if self._check_jira_context_for_pattern(jira_context, ['invalid value', 'invalid']):
+                    # Check if we already have this from advanced analysis
+                    if not any('Collection Time' in bc[0] for bc in behavioral_changes):
                         behavioral_changes.append((
                             "Collection Time Column Display",
                             "Collection time column displayed 'Invalid value' for some orders, even when valid data existed",
                             "Collection time column now correctly displays actual collection time values. Invalid value message only appears when data is truly invalid"
                         ))
-                    elif 'different values' in summary or 'values' in issue_desc:
+                elif self._check_jira_context_for_pattern(jira_context, ['different values', 'values', 'value']):
+                    if not any('Collection Time' in bc[0] for bc in behavioral_changes):
                         behavioral_changes.append((
                             "Collection Time Value Handling",
                             "Collection time values were not consistently displayed or validated",
                             "Collection time values are now properly validated and displayed consistently across the orders list"
                         ))
-                
-                # Orders list related
-                if 'orders list' in summary or 'order list' in issue_desc:
-                    if 'column' in summary or 'column' in issue_desc:
+            
+            # Orders list related
+            if self._check_jira_context_for_pattern(jira_context, ['orders list', 'order list']):
+                if self._check_jira_context_for_pattern(jira_context, ['column', 'columns']):
+                    if not any('Orders List' in bc[0] for bc in behavioral_changes):
                         behavioral_changes.append((
                             "Orders List Column Display",
                             "Orders list column showed incorrect or inconsistent values",
                             "Orders list column now displays correct and consistent values based on proper validation"
                         ))
-                
-                # Sample description related issues
-                if 'sample description' in summary or 'sample description' in issue_desc or 'sample.*description' in diff_lower:
-                    if 'save' in summary or 'save' in issue_desc or 'not saved' in summary or 'not saved' in issue_desc:
+            
+            # Sample description related issues
+            if self._check_jira_context_for_pattern(jira_context, ['sample description']):
+                if self._check_jira_context_for_pattern(jira_context, ['save', 'not saved', 'saving', 'persist']):
+                    # Check if we already have this from advanced analysis
+                    if not any('Sample Description' in bc[0] for bc in behavioral_changes):
                         behavioral_changes.append((
                             "Sample Description Saving",
                             "Sample description was not being saved to the order, particularly in automation environment",
                             "Sample description is now properly saved to the order when entered, working correctly in all environments including automation"
                         ))
-                    elif 'description' in summary and ('save' in summary or 'save' in issue_desc):
+                elif self._check_jira_context_for_pattern(jira_context, ['description'], require_all=False) and \
+                     self._check_jira_context_for_pattern(jira_context, ['save', 'persist']):
+                    if not any('Sample Description' in bc[0] for bc in behavioral_changes):
                         behavioral_changes.append((
                             "Sample Description Persistence",
                             "Sample description data was not persisted correctly when saved",
                             "Sample description is now correctly saved and persisted to the order database"
                         ))
-                
-                # Collection & Sample reception related
-                if 'collection' in summary and 'sample' in summary:
-                    if 'save' in summary or 'save' in issue_desc or 'not saved' in summary:
+            
+            # Collection & Sample reception related
+            if self._check_jira_context_for_pattern(jira_context, ['collection', 'sample'], require_all=True):
+                if self._check_jira_context_for_pattern(jira_context, ['save', 'not saved', 'saving']):
+                    if not any('Collection Sample' in bc[0] for bc in behavioral_changes):
                         behavioral_changes.append((
                             "Collection Sample Data Saving",
                             "Sample-related data (description, reception info) was not being saved correctly during collection",
                             "Sample data is now properly saved during the collection and sample reception process"
                         ))
         
-        # Analyze code patterns for behavioral changes
-        # Function signature changes - new parameters
-        if re.search(r'(\+\s*.*\([^)]*inuse|inuse\s*[,)])', diff, re.IGNORECASE):
-            behavioral_changes.append((
-                "Filtering Capability",
-                "Functions did not support filtering by usage status",
-                "Functions now support filtering by 'inUse' status parameter, allowing selective display of active items"
-            ))
-        
-        # Validation method changes
-        if 'isempty' in diff_lower and 'hasdate' in diff_lower:
-            # Check if IsEmpty was replaced with HasDate
-            if re.search(r'-\s*.*IsEmpty|-\s*.*isEmpty', diff) and re.search(r'\+\s*.*HasDate|\+\s*.*hasdate', diff):
-                behavioral_changes.append((
-                    "Date/Time Validation",
-                    "Used generic IsEmpty() check which could incorrectly validate date/time fields",
-                    "Now uses HasDate() for accurate date/time validation, ensuring proper handling of date fields"
-                ))
-        
-        # Filter function additions
-        if re.search(r'filteroutsharedremoved|filter.*removed.*user', diff_lower):
-            behavioral_changes.append((
-                "Removed Items Filtering",
-                "Removed items (dashboards, orders, etc.) remained visible in lists and dropdowns",
-                "Removed items are now automatically filtered out and do not appear in user-facing lists"
-            ))
-        
-        # Collection time specific code changes
-        if 'collectiontime' in diff_lower or 'collection_time' in diff_lower:
-            # Check for validation improvements
-            if re.search(r'-\s*.*invalid|-\s*.*Invalid', diff, re.IGNORECASE):
-                behavioral_changes.append((
-                    "Collection Time Validation",
-                    "Collection time field showed 'Invalid value' incorrectly for valid data",
-                    "Collection time validation logic improved to correctly identify valid vs invalid values"
-                ))
-            elif re.search(r'\+\s*.*hasdate|\+\s*.*HasDate', diff):
-                behavioral_changes.append((
-                    "Collection Time Display Logic",
-                    "Collection time display logic did not properly check for valid date values",
-                    "Collection time now uses proper date validation (HasDate) before display, preventing false 'Invalid value' messages"
-                ))
-        
+        # Additional code pattern analysis (complement advanced analyzer)
         # User-specific filtering
         if re.search(r'current.*user|user.*filter|filter.*user', diff_lower):
-            behavioral_changes.append((
-                "User-Specific Content",
-                "All items were shown to all users regardless of ownership or removal status",
-                "Content is now filtered based on current user context, hiding items removed by the user"
-            ))
+            if not any('User-Specific' in bc[0] or 'Filtering' in bc[0] for bc in behavioral_changes):
+                behavioral_changes.append((
+                    "User-Specific Content",
+                    "All items were shown to all users regardless of ownership or removal status",
+                    "Content is now filtered based on current user context, hiding items removed by the user"
+                ))
         
         # List/display operations
         if 'list' in diff_lower and ('close' in diff_lower or 'open' in diff_lower):
-            behavioral_changes.append((
-                "List Management",
-                "List operations and filtering were embedded in display logic",
-                "List operations extracted to dedicated functions, improving maintainability and consistency"
-            ))
-        
-        # Description-based analysis (if Jira context not available)
-        if not behavioral_changes and description:
-            # Extract key phrases from description
-            if 'collection time' in desc_lower and 'column' in desc_lower:
+            if not any('List Management' in bc[0] for bc in behavioral_changes):
                 behavioral_changes.append((
-                    "Collection Time Column",
-                    "Collection time column displayed incorrect values or 'Invalid value' inappropriately",
-                    "Collection time column now displays correct values with proper validation"
-                ))
-            elif 'remove' in desc_lower and ('dashboard' in desc_lower or 'item' in desc_lower):
-                behavioral_changes.append((
-                    "Item Removal",
-                    "Removed items remained visible in user interfaces",
-                    "Removed items are now properly hidden from user interfaces"
+                    "List Management",
+                    "List operations and filtering were embedded in display logic",
+                    "List operations extracted to dedicated functions, improving maintainability and consistency"
                 ))
         
-        # If still no changes detected, analyze diff structure
-        if not behavioral_changes:
+        # Remove duplicates while preserving order
+        seen = set()
+        unique_changes = []
+        for change in behavioral_changes:
+            # Use aspect name and first part of before behavior as key
+            key = (change[0], change[1][:50] if len(change[1]) > 50 else change[1])
+            if key not in seen:
+                seen.add(key)
+                unique_changes.append(change)
+        
+        # If still no changes detected, provide fallback analysis
+        if not unique_changes:
             diff_lines = diff.split('\n')
             added = sum(1 for line in diff_lines if line.startswith('+') and not line.startswith('+++'))
             removed = sum(1 for line in diff_lines if line.startswith('-') and not line.startswith('---'))
@@ -968,31 +1074,31 @@ class ChangeAnalyzer:
             # Look for function additions
             new_functions = len(re.findall(r'\+\s*(?:inline\s+)?(?:static\s+)?(?:const\s+)?\w+\s+\w+\s*\(', diff))
             if new_functions > 0:
-                behavioral_changes.append((
+                unique_changes.append((
                     "New Functionality",
                     "Previous implementation lacked this capability",
                     f"New functionality added with {new_functions} new function(s) to enhance system behavior"
                 ))
             elif added > removed * 1.5:
-                behavioral_changes.append((
+                unique_changes.append((
                     "Feature Enhancement",
                     "Previous behavior with limited functionality",
                     "Enhanced functionality added to improve user experience and system capabilities"
                 ))
             elif removed > added * 1.5:
-                behavioral_changes.append((
+                unique_changes.append((
                     "Code Optimization",
                     "Previous implementation contained redundant or unnecessary code",
                     "Code simplified and optimized, removing redundancy while maintaining functionality"
                 ))
             else:
-                behavioral_changes.append((
+                unique_changes.append((
                     "Functionality Update",
                     "Previous behavior",
                     "Updated to improve accuracy, validation, or user experience based on requirements"
                 ))
         
-        return behavioral_changes
+        return unique_changes
     
     def _extract_before_after_changes(self, diff: str) -> List[tuple]:
         """Extract before/after code changes from diff."""
