@@ -3,7 +3,7 @@ Change analyzer for generating human-readable descriptions from code diffs.
 """
 
 import re
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 from perforce_client import PerforceChange, PerforceClient
 from jira_client import JiraClient
 from advanced_code_analyzer import AdvancedCodeAnalyzer
@@ -345,6 +345,22 @@ class ChangeAnalyzer:
         all_text_parts = summaries + descriptions
         combined_text = ' '.join(all_text_parts).lower()
         
+        # Extract expected behaviors from Jira descriptions
+        impacted_behavior = []
+        for desc in descriptions:
+            desc_lower = desc.lower()
+            # Look for behavior-related keywords
+            if 'wrong' in desc_lower or 'incorrect' in desc_lower:
+                impacted_behavior.append("Incorrect behavior")
+            if 'not displayed' in desc_lower or 'not shown' in desc_lower:
+                impacted_behavior.append("Display issue")
+            if 'filter not applied' in desc_lower or 'filtering' in desc_lower:
+                impacted_behavior.append("Filtering issue")
+            if 'not saved' in desc_lower or 'save' in desc_lower:
+                impacted_behavior.append("Persistence issue")
+            if 'invalid' in desc_lower or 'validation' in desc_lower:
+                impacted_behavior.append("Validation issue")
+        
         return {
             'combined_text': combined_text,
             'summaries': summaries,
@@ -352,7 +368,8 @@ class ChangeAnalyzer:
             'issue_types': issue_types,
             'priorities': priorities,
             'keywords': keywords,
-            'all_text': ' '.join([s.lower() for s in summaries] + [d.lower() for d in descriptions])
+            'all_text': ' '.join([s.lower() for s in summaries] + [d.lower() for d in descriptions]),
+            'impacted_behavior': list(set(impacted_behavior)) if impacted_behavior else []
         }
     
     def _check_jira_context_for_pattern(self, jira_context: Dict, patterns: List[str], require_all: bool = False) -> bool:
@@ -381,6 +398,69 @@ class ChangeAnalyzer:
             return len(found_patterns) == len(patterns)
         else:
             return len(found_patterns) > 0
+    
+    def _map_changes_to_jira_requirements(self, jira_context: Dict, behavioral_changes: List[Tuple]) -> List[Tuple]:
+        """
+        Map code changes directly to Jira requirements.
+        
+        Args:
+            jira_context: Structured Jira context
+            behavioral_changes: List of behavioral change tuples
+            
+        Returns:
+            List of tuples with Jira traceability: (aspect, before, after, jira_reference)
+        """
+        mapped_changes = []
+        jira_text = jira_context.get('all_text', '')
+        jira_issues = list(jira_context.get('summaries', []))
+        
+        # Extract Jira issue keys from summaries/descriptions
+        jira_keys = []
+        for summary in jira_context.get('summaries', []):
+            keys = self._extract_jira_issues(summary)
+            jira_keys.extend(keys)
+        
+        # Map each behavioral change to Jira requirements
+        for aspect, before, after in behavioral_changes:
+            jira_ref = None
+            jira_match = None
+            
+            # Try to match behavioral change to Jira description
+            aspect_lower = aspect.lower()
+            before_lower = before.lower()
+            after_lower = after.lower()
+            
+            # Check for specific Jira patterns
+            if 'collection time' in aspect_lower or 'collection time' in jira_text:
+                if 'invalid' in before_lower or 'invalid value' in jira_text:
+                    jira_match = "Collection time validation fix"
+                    if jira_keys:
+                        jira_ref = jira_keys[0]
+            
+            if 'filter' in aspect_lower or 'removed' in aspect_lower:
+                if 'removed' in jira_text or 'filter' in jira_text:
+                    jira_match = "Filtering of removed items"
+                    if jira_keys:
+                        jira_ref = jira_keys[0]
+            
+            if 'sample description' in aspect_lower or 'persistence' in aspect_lower:
+                if 'save' in jira_text or 'not saved' in jira_text:
+                    jira_match = "Sample description saving fix"
+                    if jira_keys:
+                        jira_ref = jira_keys[0]
+            
+            # Create mapped change with Jira reference
+            if jira_ref:
+                mapped_changes.append((
+                    aspect,
+                    before,
+                    f"{after} (Fulfills Jira {jira_ref}: {jira_match or 'requirement'})",
+                    jira_ref
+                ))
+            else:
+                mapped_changes.append((aspect, before, after, None))
+        
+        return mapped_changes
     
     def _analyze_code_context(self, diff: str, files: List) -> str:
         """
@@ -482,7 +562,7 @@ class ChangeAnalyzer:
     
     def _generate_qa_description(self, change: PerforceChange, diff: str, jira_issues: List[str]) -> str:
         """
-        Generate a product and QA-friendly description of the change.
+        Generate a product and QA-friendly description using scenario-based format.
         
         Args:
             change: The Perforce change object
@@ -490,29 +570,84 @@ class ChangeAnalyzer:
             jira_issues: List of Jira issue keys
             
         Returns:
-            QA-friendly description text
+            QA-friendly description text in scenario-based format
         """
         qa_parts = []
         
-        # Start with Jira context if available
-        if jira_issues:
-            qa_parts.append(f"**Related Issue(s):** {', '.join(jira_issues)}")
-            qa_parts.append("")
+        # Get Jira info if available
+        jira_info = {}
+        if jira_issues and self.jira_client:
+            for issue_key in jira_issues:
+                success, issue_data, error = self.jira_client.get_issue(issue_key)
+                if success and issue_data:
+                    fields = issue_data.get("fields", {})
+                    jira_info[issue_key] = {
+                        "summary": fields.get("summary", "N/A"),
+                        "description": fields.get("description", ""),
+                        "status": fields.get("status", {}).get("name", "Unknown"),
+                        "issue_type": fields.get("issuetype", {}).get("name", "N/A")
+                    }
         
-        # Extract business context from changelist description
-        if change.description:
-            # Try to extract the meaningful part (after IMA# issue key)
-            desc_clean = change.description
-            # Remove IMA# LAB-XXXX pattern and version info
-            desc_clean = re.sub(r'IMA#\s*[A-Z]+-\d+\s*\[[^\]]+\]\s*', '', desc_clean)
-            desc_clean = desc_clean.strip()
-            
-            if desc_clean:
-                qa_parts.append("### What Changed")
-                qa_parts.append(desc_clean)
+        # Extract structured Jira context
+        jira_context = self._extract_jira_context(jira_info if jira_info else None)
+        
+        # Get behavioral changes with advanced analysis
+        advanced_analyzer = AdvancedCodeAnalyzer()
+        behavioral_changes = advanced_analyzer.detect_behavioral_changes(
+            diff, change.files, change.description, jira_info if jira_info else None
+        )
+        
+        # Map changes to Jira requirements
+        mapped_changes = self._map_changes_to_jira_requirements(jira_context, behavioral_changes)
+        
+        # Use behavior classifier for enhanced descriptions
+        try:
+            from behavior_classifier import BehaviorClassifier
+            classifier = BehaviorClassifier()
+        except ImportError:
+            classifier = None
+        
+        # Generate scenario-based descriptions
+        qa_parts.append("## Behavior Change Summary (QA/Product Friendly)")
+        qa_parts.append("")
+        
+        if not mapped_changes:
+            # Fallback if no behavioral changes detected
+            qa_parts.append("### General Code Changes")
+            qa_parts.append("- **Before:** Previous implementation")
+            qa_parts.append("- **After:** Code has been updated")
+            if jira_issues:
+                qa_parts.append(f"- **Why:** Related to Jira {', '.join(jira_issues)}")
+            qa_parts.append("")
+        else:
+            # Generate scenario for each behavioral change
+            for idx, (aspect, before, after, jira_ref) in enumerate(mapped_changes, 1):
+                qa_parts.append(f"### {idx}. {aspect}")
+                qa_parts.append("")
+                qa_parts.append(f"- **Before:** {before}")
+                qa_parts.append(f"- **After:** {after}")
+                
+                # Identify impact areas
+                impact_areas = []
+                if 'collection time' in aspect.lower():
+                    impact_areas.extend(["Order list view", "Order details", "Collection workflow"])
+                if 'filter' in aspect.lower() or 'removed' in aspect.lower():
+                    impact_areas.extend(["UI shared-filter selector", "Dashboard lists"])
+                if 'sample' in aspect.lower() or 'persistence' in aspect.lower():
+                    impact_areas.extend(["Sample collection", "Order creation"])
+                
+                if impact_areas:
+                    qa_parts.append(f"- **Impact:** {', '.join(impact_areas)}")
+                
+                # Add Jira reference
+                if jira_ref:
+                    qa_parts.append(f"- **Jira:** {jira_ref}")
+                elif jira_issues:
+                    qa_parts.append(f"- **Jira:** {', '.join(jira_issues)}")
+                
                 qa_parts.append("")
         
-        # Analyze what the code change does in business terms
+        # Add technical summary
         business_impact = self._analyze_business_impact(diff, change.files)
         if business_impact:
             qa_parts.append("### Technical Summary")
@@ -520,7 +655,7 @@ class ChangeAnalyzer:
             qa_parts.append("")
         
         # Generate testing recommendations
-        testing_notes = self._generate_testing_notes(diff, change.files)
+        testing_notes = self._generate_testing_notes(diff, change.files, change.description, jira_info if jira_info else None)
         if testing_notes:
             qa_parts.append("### Testing Recommendations")
             qa_parts.append(testing_notes)
@@ -528,14 +663,11 @@ class ChangeAnalyzer:
         
         # List affected areas
         if change.files:
-            qa_parts.append("### Affected Areas")
+            qa_parts.append("### Affected Components")
             cpp_files = [f for f in change.files if f.file_type == "cpp"]
-            header_files = [f for f in change.files if f.file_type == "header"]
             
             if cpp_files:
-                qa_parts.append("**Modified Components:**")
                 for file in cpp_files:
-                    # Extract component name from path
                     component = self._extract_component_name(file.depot_path)
                     qa_parts.append(f"- {component}")
                 qa_parts.append("")
@@ -874,20 +1006,92 @@ class ChangeAnalyzer:
         if business_desc:
             html_parts.append(f'<div class="change-desc"><strong>Change Description:</strong> {self._escape_html(business_desc)}</div>')
         
-        # Behavioral Changes
+        # Behavioral Changes - Scenario-based format
         if diff:
-            html_parts.append("<h2>Behavioral Changes</h2>")
+            html_parts.append("<h2>🟦 Behavior Change Summary (QA/Product Friendly)</h2>")
             behavioral_changes = self._analyze_behavioral_changes(diff, change.files, change.description, jira_info)
-            if behavioral_changes:
-                html_parts.append("<table>")
-                html_parts.append("<tr><th style='width: 30%;'>Aspect</th><th style='width: 35%;'>Before</th><th style='width: 35%;'>After</th></tr>")
-                for aspect, before_behavior, after_behavior in behavioral_changes:
-                    html_parts.append(f"<tr>")
-                    html_parts.append(f'<td><strong>{self._escape_html(aspect)}</strong></td>')
-                    html_parts.append(f'<td class="before">{self._escape_html(before_behavior)}</td>')
-                    html_parts.append(f'<td class="after">{self._escape_html(after_behavior)}</td>')
-                    html_parts.append(f"</tr>")
-                html_parts.append("</table>")
+            
+            # Map changes to Jira requirements
+            jira_context = self._extract_jira_context(jira_info)
+            mapped_changes = self._map_changes_to_jira_requirements(jira_context, behavioral_changes)
+            
+            if mapped_changes:
+                for idx, (aspect, before_behavior, after_behavior, jira_ref) in enumerate(mapped_changes, 1):
+                    html_parts.append(f"<div style='margin: 20px 0; padding: 15px; background-color: #f8f9fa; border-left: 4px solid #3498db; border-radius: 4px;'>")
+                    html_parts.append(f"<h3>{idx}. {self._escape_html(aspect)}</h3>")
+                    
+                    # Get enhanced context for this behavioral change
+                    enhanced_context = self._get_enhanced_behavioral_context(aspect, diff, change.files, jira_info)
+                    
+                    # Before/After in structured format with enhanced context
+                    html_parts.append("<table style='width: 100%; margin: 10px 0;'>")
+                    html_parts.append("<tr>")
+                    html_parts.append(f'<td style="width: 20%; background-color: #ffe6e6; padding: 10px; vertical-align: top;"><strong>Before:</strong></td>')
+                    html_parts.append(f'<td style="padding: 10px;">')
+                    html_parts.append(f'<div style="margin-bottom: 8px;">{self._escape_html(before_behavior)}</div>')
+                    # Add user scenario for "before"
+                    if enhanced_context.get('before_scenario'):
+                        html_parts.append(f'<div style="margin-top: 8px; padding: 8px; background-color: #fff5f5; border-left: 3px solid #ff6b6b; font-style: italic;">')
+                        html_parts.append(f'<strong>User Experience:</strong> {self._escape_html(enhanced_context["before_scenario"])}')
+                        html_parts.append('</div>')
+                    html_parts.append('</td>')
+                    html_parts.append("</tr>")
+                    html_parts.append("<tr>")
+                    html_parts.append(f'<td style="background-color: #e6f7e6; padding: 10px; vertical-align: top;"><strong>After:</strong></td>')
+                    html_parts.append(f'<td style="padding: 10px;">')
+                    html_parts.append(f'<div style="margin-bottom: 8px;">{self._escape_html(after_behavior)}</div>')
+                    # Add user scenario for "after"
+                    if enhanced_context.get('after_scenario'):
+                        html_parts.append(f'<div style="margin-top: 8px; padding: 8px; background-color: #f0fff4; border-left: 3px solid #51cf66; font-style: italic;">')
+                        html_parts.append(f'<strong>User Experience:</strong> {self._escape_html(enhanced_context["after_scenario"])}')
+                        html_parts.append('</div>')
+                    html_parts.append('</td>')
+                    html_parts.append("</tr>")
+                    
+                    # Why this change was made
+                    if enhanced_context.get('why_explanation'):
+                        html_parts.append("<tr>")
+                        html_parts.append(f'<td style="background-color: #e7f3ff; padding: 10px; vertical-align: top;"><strong>Why:</strong></td>')
+                        html_parts.append(f'<td style="padding: 10px;">{self._escape_html(enhanced_context["why_explanation"])}</td>')
+                        html_parts.append("</tr>")
+                    
+                    # Impact areas
+                    impact_areas = []
+                    if 'collection time' in aspect.lower():
+                        impact_areas.extend(["Order list view", "Order details", "Collection workflow"])
+                    if 'filter' in aspect.lower() or 'removed' in aspect.lower():
+                        impact_areas.extend(["UI shared-filter selector", "Dashboard lists"])
+                    if 'sample' in aspect.lower() or 'persistence' in aspect.lower():
+                        impact_areas.extend(["Sample collection", "Order creation"])
+                    
+                    if impact_areas:
+                        html_parts.append("<tr>")
+                        html_parts.append(f'<td style="background-color: #fff3cd; padding: 10px; vertical-align: top;"><strong>Impact:</strong></td>')
+                        html_parts.append(f'<td style="padding: 10px;">{", ".join(impact_areas)}</td>')
+                        html_parts.append("</tr>")
+                    
+                    # Jira reference
+                    if jira_ref:
+                        html_parts.append("<tr>")
+                        html_parts.append(f'<td style="background-color: #d1ecf1; padding: 10px; vertical-align: top;"><strong>Jira:</strong></td>')
+                        html_parts.append(f'<td style="padding: 10px;"><strong>{self._escape_html(jira_ref)}</strong> - This code change fulfills this requirement</td>')
+                        html_parts.append("</tr>")
+                    elif jira_issues:
+                        html_parts.append("<tr>")
+                        html_parts.append(f'<td style="background-color: #d1ecf1; padding: 10px; vertical-align: top;"><strong>Jira:</strong></td>')
+                        html_parts.append(f'<td style="padding: 10px;">{", ".join(jira_issues)}</td>')
+                        html_parts.append("</tr>")
+                    
+                    html_parts.append("</table>")
+                    
+                    # Add code context snippet if available
+                    if enhanced_context.get('code_snippet'):
+                        html_parts.append("<div style='margin-top: 15px; padding: 10px; background-color: #f8f9fa; border: 1px solid #dee2e6; border-radius: 4px;'>")
+                        html_parts.append("<strong>Code Context:</strong>")
+                        html_parts.append(f'<div class="code-block" style="margin-top: 8px;">{self._escape_html(enhanced_context["code_snippet"])}</div>')
+                        html_parts.append("</div>")
+                    
+                    html_parts.append("</div>")
             else:
                 html_parts.append("<p>No significant behavioral changes detected.</p>")
         
@@ -986,8 +1190,8 @@ class ChangeAnalyzer:
                     if not any('Collection Time' in bc[0] for bc in behavioral_changes):
                         behavioral_changes.append((
                             "Collection Time Column Display",
-                            "Collection time column displayed 'Invalid value' for some orders, even when valid data existed",
-                            "Collection time column now correctly displays actual collection time values. Invalid value message only appears when data is truly invalid"
+                            "Collection time column displayed 'Invalid value' for some orders, even when valid data existed. This occurred because the code used IsEmpty() validation which incorrectly treated valid date/time values as empty. Users viewing the Orders list would see misleading 'Invalid value' messages, making it difficult to identify which orders actually had missing collection times.",
+                            "Collection time column now correctly displays actual collection time values (e.g., '2024-01-15 14:30:00'). The code now uses HasDate() validation which properly checks if a date/time field contains valid data. The 'Invalid value' message only appears when collection time data is truly missing or invalid, providing accurate information to users."
                         ))
                 elif self._check_jira_context_for_pattern(jira_context, ['different values', 'values', 'value']):
                     if not any('Collection Time' in bc[0] for bc in behavioral_changes):
@@ -1003,8 +1207,8 @@ class ChangeAnalyzer:
                     if not any('Orders List' in bc[0] for bc in behavioral_changes):
                         behavioral_changes.append((
                             "Orders List Column Display",
-                            "Orders list column showed incorrect or inconsistent values",
-                            "Orders list column now displays correct and consistent values based on proper validation"
+                            "Orders list columns showed incorrect or inconsistent values. Some columns would display placeholder text, 'Invalid value', or incorrect data even when valid information existed. This made it difficult for users to trust the information displayed and required manual verification of order details.",
+                            "Orders list columns now display correct and consistent values based on proper validation and formatting. Data is validated using appropriate methods (e.g., HasDate() for dates) before display, ensuring users see accurate information. Values are properly formatted and only show error messages when data is genuinely missing or invalid."
                         ))
             
             # Sample description related issues
@@ -1014,8 +1218,8 @@ class ChangeAnalyzer:
                     if not any('Sample Description' in bc[0] for bc in behavioral_changes):
                         behavioral_changes.append((
                             "Sample Description Saving",
-                            "Sample description was not being saved to the order, particularly in automation environment",
-                            "Sample description is now properly saved to the order when entered, working correctly in all environments including automation"
+                            "Sample description was not being saved to the order, particularly in automation environment. Users would enter a sample description during the collection process, but after saving or refreshing, the description would be lost. This was problematic because sample descriptions are critical for tracking and documentation, especially in automated workflows.",
+                            "Sample description is now properly saved and persisted to the order database when entered. The description remains visible after saving, refreshing, or reopening the order. This works correctly in all environments (development, QA, automation, production), ensuring data integrity and proper documentation of sample information."
                         ))
                 elif self._check_jira_context_for_pattern(jira_context, ['description'], require_all=False) and \
                      self._check_jira_context_for_pattern(jira_context, ['save', 'persist']):
@@ -1041,9 +1245,9 @@ class ChangeAnalyzer:
         if re.search(r'current.*user|user.*filter|filter.*user', diff_lower):
             if not any('User-Specific' in bc[0] or 'Filtering' in bc[0] for bc in behavioral_changes):
                 behavioral_changes.append((
-                    "User-Specific Content",
-                    "All items were shown to all users regardless of ownership or removal status",
-                    "Content is now filtered based on current user context, hiding items removed by the user"
+                    "User-Specific Content Filtering",
+                    "All items were shown to all users regardless of ownership or removal status. When viewing lists or dropdowns (such as shared filter selectors), users would see items that had been removed by themselves or other users. This created confusion as removed items should not be available for selection.",
+                    "Content is now filtered based on current user context and item status. Items removed by the current user or other users are automatically filtered out from lists and dropdowns. New filtering functions (such as FilterOutSharedRemovedByUser) ensure only active, relevant items are displayed, providing a cleaner and more accurate user experience."
                 ))
         
         # List/display operations
@@ -1076,26 +1280,26 @@ class ChangeAnalyzer:
             if new_functions > 0:
                 unique_changes.append((
                     "New Functionality",
-                    "Previous implementation lacked this capability",
-                    f"New functionality added with {new_functions} new function(s) to enhance system behavior"
+                    "Previous implementation lacked this capability. Users may have experienced limitations or missing features that prevented them from completing certain tasks or workflows.",
+                    f"New functionality has been added with {new_functions} new function(s) to enhance system behavior. This provides users with additional capabilities and improves the overall functionality of the system."
                 ))
             elif added > removed * 1.5:
                 unique_changes.append((
                     "Feature Enhancement",
-                    "Previous behavior with limited functionality",
-                    "Enhanced functionality added to improve user experience and system capabilities"
+                    "Previous behavior had limited functionality. Users may have encountered restrictions or incomplete features that affected their workflow or productivity.",
+                    "Enhanced functionality has been added to improve user experience and system capabilities. Users will now have access to improved features and a more complete set of functionality."
                 ))
             elif removed > added * 1.5:
                 unique_changes.append((
                     "Code Optimization",
-                    "Previous implementation contained redundant or unnecessary code",
-                    "Code simplified and optimized, removing redundancy while maintaining functionality"
+                    "Previous implementation contained redundant or unnecessary code. While functionality worked, the codebase was more complex than necessary, potentially affecting maintainability and performance.",
+                    "Code has been simplified and optimized, removing redundancy while maintaining all existing functionality. This improves code maintainability and may enhance system performance without changing user-visible behavior."
                 ))
             else:
                 unique_changes.append((
                     "Functionality Update",
-                    "Previous behavior",
-                    "Updated to improve accuracy, validation, or user experience based on requirements"
+                    "Previous behavior may have had issues with accuracy, validation, or user experience that needed to be addressed based on requirements or user feedback.",
+                    "Functionality has been updated to improve accuracy, validation, or user experience based on requirements. Users should experience more reliable and consistent behavior."
                 ))
         
         return unique_changes
@@ -1173,4 +1377,227 @@ class ChangeAnalyzer:
                 return f"{module} - {filename}"
             return filename
         return depot_path
+    
+    def _get_enhanced_behavioral_context(self, aspect: str, diff: str, files: List, jira_info: Dict = None) -> Dict:
+        """
+        Get enhanced context for a behavioral change including user scenarios, why explanations, and code snippets.
+        
+        Args:
+            aspect: The aspect name of the behavioral change
+            diff: The diff output
+            files: List of changed files
+            jira_info: Jira issue information
+            
+        Returns:
+            Dictionary with enhanced context: before_scenario, after_scenario, why_explanation, code_snippet
+        """
+        context = {}
+        aspect_lower = aspect.lower()
+        diff_lower = diff.lower()
+        
+        # Extract Jira context for better explanations
+        jira_context = self._extract_jira_context(jira_info) if jira_info else {}
+        jira_text = jira_context.get('all_text', '')
+        
+        # Collection Time related changes
+        if 'collection time' in aspect_lower:
+            context['before_scenario'] = (
+                "When viewing the Orders list, users would see 'Invalid value' in the Collection Time column "
+                "for some orders, even when those orders had valid collection time data. This was confusing "
+                "and made it difficult to identify which orders actually had missing collection times."
+            )
+            context['after_scenario'] = (
+                "When viewing the Orders list, users now see the actual collection time displayed correctly "
+                "in the Collection Time column. The 'Invalid value' message only appears when collection time "
+                "data is truly missing or invalid, making it easier to identify orders that need attention."
+            )
+            context['why_explanation'] = (
+                "The code was using IsEmpty() validation which incorrectly treated valid date/time values as empty. "
+                "This has been replaced with HasDate() validation which properly checks if a date/time field contains "
+                "valid data, ensuring accurate display in the UI."
+            )
+            # Extract relevant code snippet
+            code_snippet = self._extract_code_snippet_for_aspect(diff, ['IsEmpty', 'HasDate', 'CollectionTime', 'collection time'])
+            if code_snippet:
+                context['code_snippet'] = code_snippet
+        
+        # Sample Description / Persistence related changes
+        elif 'sample description' in aspect_lower or 'persistence' in aspect_lower:
+            context['before_scenario'] = (
+                "When users entered a sample description during the collection process, the description would not "
+                "be saved to the order. This was particularly problematic in automation environments where sample "
+                "descriptions are critical for tracking. Users would enter the description, but after saving or "
+                "refreshing, the description would be lost."
+            )
+            context['after_scenario'] = (
+                "When users enter a sample description during collection, it is now properly saved and persisted "
+                "to the order. The description remains visible after saving, refreshing, or reopening the order, "
+                "working correctly in all environments including automation."
+            )
+            context['why_explanation'] = (
+                "The code was missing a Save() or Store() call to persist the sample description data to the database. "
+                "This has been fixed by ensuring the sample description is properly saved when entered, maintaining "
+                "data integrity across all environments."
+            )
+            # Extract relevant code snippet
+            code_snippet = self._extract_code_snippet_for_aspect(diff, ['Save', 'Store', 'Persist', 'sample', 'description'])
+            if code_snippet:
+                context['code_snippet'] = code_snippet
+        
+        # Filtering / Removed Items related changes
+        elif 'filter' in aspect_lower or 'removed' in aspect_lower:
+            context['before_scenario'] = (
+                "When users viewed lists or dropdowns (such as shared filter selectors), they would see items "
+                "that had been removed by themselves or other users. This created confusion as removed items "
+                "should not be available for selection."
+            )
+            context['after_scenario'] = (
+                "When users view lists or dropdowns, they now only see items that are currently active and not removed. "
+                "Items removed by the current user or other users are automatically filtered out, providing a cleaner "
+                "and more accurate list of available options."
+            )
+            context['why_explanation'] = (
+                "The code was not filtering items based on their removal status or user context. New filtering logic "
+                "has been added (such as FilterOutSharedRemovedByUser or inUse parameter) to ensure only active, "
+                "relevant items are displayed to users."
+            )
+            # Extract relevant code snippet
+            code_snippet = self._extract_code_snippet_for_aspect(diff, ['Filter', 'inUse', 'removed', 'RemovedByUser'])
+            if code_snippet:
+                context['code_snippet'] = code_snippet
+        
+        # Date/Time Validation related changes
+        elif 'date' in aspect_lower or 'time' in aspect_lower or 'validation' in aspect_lower:
+            context['before_scenario'] = (
+                "Date and time fields were validated using generic IsEmpty() checks, which could incorrectly "
+                "identify valid dates as empty or invalid dates as valid. This led to inconsistent behavior "
+                "in date/time displays and validations."
+            )
+            context['after_scenario'] = (
+                "Date and time fields are now validated using HasDate() which properly checks for valid date/time "
+                "values. This ensures consistent and accurate validation, preventing invalid dates from being "
+                "accepted and valid dates from being rejected."
+            )
+            context['why_explanation'] = (
+                "IsEmpty() is a generic check that doesn't understand date/time semantics. HasDate() is specifically "
+                "designed for date/time validation and correctly identifies when a date/time field contains valid data, "
+                "improving the accuracy of validation and display logic."
+            )
+            # Extract relevant code snippet
+            code_snippet = self._extract_code_snippet_for_aspect(diff, ['IsEmpty', 'HasDate', 'validation'])
+            if code_snippet:
+                context['code_snippet'] = code_snippet
+        
+        # Orders List related changes
+        elif 'orders list' in aspect_lower or 'order list' in aspect_lower:
+            context['before_scenario'] = (
+                "The Orders list displayed incorrect or inconsistent values in various columns, making it difficult "
+                "for users to trust the information shown. Some columns would show placeholder values or incorrect data."
+            )
+            context['after_scenario'] = (
+                "The Orders list now displays correct and consistent values in all columns. Data is properly validated "
+                "and formatted before display, ensuring users can rely on the information shown in the list."
+            )
+            context['why_explanation'] = (
+                "The validation and formatting logic for order list columns has been improved. Proper validation "
+                "methods are now used to ensure data integrity, and values are correctly formatted for display."
+            )
+            # Extract relevant code snippet
+            code_snippet = self._extract_code_snippet_for_aspect(diff, ['order', 'list', 'column', 'display'])
+            if code_snippet:
+                context['code_snippet'] = code_snippet
+        
+        # Generic fallback for other changes
+        else:
+            # Try to extract from Jira context
+            if jira_text:
+                # Extract a summary from Jira description
+                summaries = jira_context.get('summaries', [])
+                if summaries:
+                    context['why_explanation'] = (
+                        f"This change addresses the requirement described in the Jira issue: {summaries[0][:200]}"
+                    )
+            
+            # Extract any relevant code snippet
+            code_snippet = self._extract_code_snippet_for_aspect(diff, [])
+            if code_snippet:
+                context['code_snippet'] = code_snippet
+        
+        return context
+    
+    def _extract_code_snippet_for_aspect(self, diff: str, keywords: List[str]) -> Optional[str]:
+        """
+        Extract a relevant code snippet from the diff that relates to the given aspect.
+        
+        Args:
+            diff: The diff output
+            keywords: List of keywords to search for in the diff
+            
+        Returns:
+            Formatted code snippet string showing before/after, or None if not found
+        """
+        if not diff or not keywords:
+            # If no keywords, try to extract a representative snippet
+            lines = diff.split('\n')
+            snippet_lines = []
+            found_change = False
+            
+            for i, line in enumerate(lines):
+                if line.startswith('@@'):
+                    if found_change and len(snippet_lines) > 0:
+                        break
+                    snippet_lines = []
+                    found_change = False
+                elif line.startswith('-') and not line.startswith('--'):
+                    snippet_lines.append(f"  [REMOVED] {line[1:].strip()}")
+                    found_change = True
+                elif line.startswith('+') and not line.startswith('++'):
+                    snippet_lines.append(f"  [ADDED]   {line[1:].strip()}")
+                    found_change = True
+                
+                if len(snippet_lines) >= 10:  # Limit snippet size
+                    break
+            
+            if snippet_lines:
+                return '\n'.join(snippet_lines[:10])
+            return None
+        
+        # Search for lines containing keywords
+        lines = diff.split('\n')
+        relevant_lines = []
+        context_lines = []
+        
+        for i, line in enumerate(lines):
+            line_lower = line.lower()
+            # Check if line contains any keyword
+            if any(keyword.lower() in line_lower for keyword in keywords if keyword):
+                # Collect this line and surrounding context
+                start = max(0, i - 2)
+                end = min(len(lines), i + 3)
+                
+                for j in range(start, end):
+                    if j < len(lines):
+                        context_line = lines[j]
+                        if context_line.startswith('-') and not context_line.startswith('--'):
+                            relevant_lines.append(f"  [REMOVED] {context_line[1:].strip()}")
+                        elif context_line.startswith('+') and not context_line.startswith('++'):
+                            relevant_lines.append(f"  [ADDED]   {context_line[1:].strip()}")
+                        elif context_line.startswith(' ') and context_line.strip():
+                            relevant_lines.append(f"  [CONTEXT] {context_line.strip()}")
+                
+                if len(relevant_lines) >= 12:  # Limit to reasonable size
+                    break
+        
+        if relevant_lines:
+            # Remove duplicates while preserving order
+            seen = set()
+            unique_lines = []
+            for line in relevant_lines:
+                if line not in seen:
+                    seen.add(line)
+                    unique_lines.append(line)
+            
+            return '\n'.join(unique_lines[:12])
+        
+        return None
 

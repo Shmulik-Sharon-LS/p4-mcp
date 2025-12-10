@@ -154,8 +154,16 @@ async def call_tool(name: str, arguments: Dict[str, Any]) -> List[TextContent]:
                 text=f"No test files generated for changelist {changelist}"
             )]
         
-        # Determine workspace root (3 levels up from mcp_server directory)
-        workspace_root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+        # Get Perforce client root (needed for path resolution and validation)
+        client_root = perforce_client.get_client_root()
+        
+        # If output_path is not provided, we need client_root to resolve relative paths
+        if not output_path:
+            if not client_root:
+                return [TextContent(
+                    type="text",
+                    text=f"Error: Could not determine Perforce client root. Please provide output_path parameter or ensure Perforce is configured correctly."
+                )]
         
         # Write test files and add to Perforce
         results = []
@@ -163,9 +171,28 @@ async def call_tool(name: str, arguments: Dict[str, Any]) -> List[TextContent]:
         
         for test_path, test_content in generated_tests:
             # Convert relative path to absolute if needed
+            # If output_path was provided, test_path is already absolute
+            # If output_path was not provided, test_path is relative and needs client_root
             if not os.path.isabs(test_path):
-                test_path = os.path.join(workspace_root, test_path)
+                if client_root:
+                    # test_path is in format: UnitTests/VC++/UT_Runner_.../Src/UT_...
+                    # Join with client_root to get full path
+                    test_path = os.path.join(client_root, test_path)
+                else:
+                    # This shouldn't happen, but handle it gracefully
+                    results.append(f"Warning: test_path is relative but no client_root available: {test_path}")
+                    continue
+            
+            # Verify file is within Perforce client root (if we know the client root)
+            if client_root:
+                # Normalize paths for comparison
+                normalized_test_path = os.path.normpath(test_path)
+                normalized_client_root = os.path.normpath(client_root)
+                if not normalized_test_path.startswith(normalized_client_root):
+                    results.append(f"Warning: Generated file path is not under your Perforce client root ({client_root}). The file will be created at {test_path}, which is outside the client workspace. You may need to move the file to a location within your Perforce workspace or adjust your client mapping if you want to submit it to Perforce.")
+            
             try:
+                
                 # Ensure directory exists
                 os.makedirs(os.path.dirname(test_path), exist_ok=True)
                 

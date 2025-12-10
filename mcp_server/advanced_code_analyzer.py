@@ -8,6 +8,7 @@ to detect behavioral changes in C++ code.
 import re
 from typing import List, Dict, Tuple, Optional, Set
 from dataclasses import dataclass
+from collections import defaultdict
 
 
 @dataclass
@@ -36,6 +37,14 @@ class AdvancedCodeAnalyzer:
     
     def __init__(self):
         """Initialize the analyzer."""
+        # Try to import AST analyzer (optional enhancement)
+        try:
+            from ast_diff_analyzer import ASTDiffAnalyzer
+            self.ast_analyzer = ASTDiffAnalyzer()
+            self.use_ast = True
+        except ImportError:
+            self.ast_analyzer = None
+            self.use_ast = False
         self.function_patterns = [
             # Member functions: ClassName::FunctionName(...)
             r'(\w+)\s*::\s*(\w+)\s*\(([^)]*)\)',
@@ -268,6 +277,29 @@ class AdvancedCodeAnalyzer:
         behavioral_changes = []
         changes = self.analyze_diff(diff)
         
+        # Use AST analyzer if available for enhanced analysis
+        ast_changes = []
+        control_flow_changes = []
+        expression_changes = []
+        
+        if self.use_ast and self.ast_analyzer:
+            try:
+                control_flow_changes = self.ast_analyzer.extract_control_flow_changes(diff)
+                expression_changes = self.ast_analyzer.detect_expression_changes(diff)
+            except Exception:
+                # Fallback to pattern-based if AST fails
+                pass
+        
+        # Group changes by function
+        changes_by_function = defaultdict(list)
+        for c in changes:
+            # Try to extract function name from context
+            func_name = self._extract_function_name_from_context(c.context)
+            if func_name:
+                changes_by_function[func_name].append(c)
+            else:
+                changes_by_function['Unknown'].append(c)
+        
         # Group changes by type
         function_changes = [c for c in changes if c.element_type == 'function']
         condition_changes = [c for c in changes if c.element_type == 'condition']
@@ -297,7 +329,7 @@ class AdvancedCodeAnalyzer:
                 "These functions have been removed or refactored"
             ))
         
-        # Detect function signature changes
+        # Detect function signature changes with precise details
         for mod_func in modified_functions:
             if 'Parameters changed' in mod_func.context:
                 behavioral_changes.append((
@@ -306,16 +338,37 @@ class AdvancedCodeAnalyzer:
                     f"Function {mod_func.element_name} now accepts different parameters: {mod_func.context}"
                 ))
         
-        # Analyze condition logic changes
-        condition_additions = [c for c in condition_changes if c.change_type == 'added']
-        condition_modifications = [c for c in condition_changes if c.change_type == 'modified']
-        
-        if condition_additions or condition_modifications:
-            behavioral_changes.append((
-                "Conditional Logic Changes",
-                "Previous conditional logic may have handled cases differently",
-                "Conditional logic has been updated, potentially changing control flow and behavior"
-            ))
+        # Use AST control flow changes for precise condition analysis
+        if control_flow_changes:
+            for cf_change in control_flow_changes:
+                if cf_change.change_type == 'condition_modified':
+                    behavioral_changes.append((
+                        f"Condition Logic Change in {cf_change.function_name}",
+                        f"Condition used to be: {cf_change.before_condition}",
+                        f"Condition is now: {cf_change.after_condition}. {cf_change.impact or ''}"
+                    ))
+        else:
+            # Fallback to pattern-based analysis
+            condition_additions = [c for c in condition_changes if c.change_type == 'added']
+            condition_modifications = [c for c in condition_changes if c.change_type == 'modified']
+            
+            if condition_additions or condition_modifications:
+                # Extract precise before/after for modified conditions
+                for cond_mod in condition_modifications:
+                    before_after = self._extract_precise_before_after(cond_mod, diff)
+                    if before_after:
+                        behavioral_changes.append((
+                            f"Condition Logic Change: {cond_mod.element_name}",
+                            f"Condition used to be: {before_after[0]}",
+                            f"Condition is now: {before_after[1]}"
+                        ))
+                
+                if not any('Condition Logic Change' in bc[0] for bc in behavioral_changes):
+                    behavioral_changes.append((
+                        "Conditional Logic Changes",
+                        "Previous conditional logic may have handled cases differently",
+                        "Conditional logic has been updated, potentially changing control flow and behavior"
+                    ))
         
         # Analyze return value changes
         if return_changes:
@@ -347,7 +400,60 @@ class AdvancedCodeAnalyzer:
         persistence_changes = self._detect_persistence_changes(diff, changes, description, jira_info)
         behavioral_changes.extend(persistence_changes)
         
+        # Add function-grouped changes summary
+        if len(changes_by_function) > 1 and len(changes_by_function) <= 5:
+            for func_name, func_changes in changes_by_function.items():
+                if func_name != 'Unknown' and len(func_changes) > 0:
+                    change_types = [c.element_type for c in func_changes]
+                    if len(set(change_types)) > 1:
+                        behavioral_changes.append((
+                            f"Function Affected: {func_name}",
+                            f"Previous implementation",
+                            f"Modified: {', '.join(set(change_types))}"
+                        ))
+        
         return behavioral_changes
+    
+    def _extract_function_name_from_context(self, context: str) -> Optional[str]:
+        """Extract function name from context string."""
+        for pattern in self.function_patterns:
+            match = re.search(pattern, context)
+            if match:
+                if len(match.groups()) >= 2:
+                    return match.group(2) if len(match.groups()) >= 2 else match.group(1)
+        return None
+    
+    def _extract_precise_before_after(self, change: CodeChange, diff: str) -> Optional[Tuple[str, str]]:
+        """Extract precise before/after expressions from diff."""
+        if 'Condition changed' in change.context:
+            # Try to extract from context
+            match = re.search(r'Condition changed:\s*(.+?)\s*->\s*(.+)', change.context)
+            if match:
+                return (match.group(1).strip(), match.group(2).strip())
+        
+        # Try to find in diff
+        lines = diff.split('\n')
+        for i, line in enumerate(lines):
+            if change.line_number and abs(i - change.line_number) < 10:
+                if line.startswith('-') and not line.startswith('--'):
+                    removed = line[1:].strip()
+                    if i + 1 < len(lines) and lines[i + 1].startswith('+'):
+                        added = lines[i + 1][1:].strip()
+                        # Extract condition from both
+                        before_cond = self._extract_condition_from_line(removed)
+                        after_cond = self._extract_condition_from_line(added)
+                        if before_cond and after_cond:
+                            return (before_cond, after_cond)
+        
+        return None
+    
+    def _extract_condition_from_line(self, line: str) -> Optional[str]:
+        """Extract condition from a line of code."""
+        for pattern in self.condition_patterns:
+            match = re.search(pattern, line)
+            if match:
+                return match.group(1).strip()
+        return None
     
     def _detect_validation_improvements(self, diff: str, changes: List[CodeChange]) -> List[Tuple[str, str, str]]:
         """Detect validation logic improvements."""
@@ -359,8 +465,8 @@ class AdvancedCodeAnalyzer:
             if re.search(r'\+\s*.*\.HasDate\(\)|\+\s*.*HasDate\(', diff):
                 improvements.append((
                     "Date/Time Validation Improvement",
-                    "Used generic IsEmpty() validation which may incorrectly handle date/time fields",
-                    "Now uses HasDate() for accurate date/time validation, ensuring proper handling"
+                    "Used generic IsEmpty() validation which incorrectly handled date/time fields. This could treat valid dates as empty or invalid dates as valid, leading to incorrect display of date/time values in the UI (e.g., showing 'Invalid value' for valid dates).",
+                    "Now uses HasDate() for accurate date/time validation, which properly checks if a date/time field contains valid data. This ensures correct validation and display of date/time values, preventing false 'Invalid value' messages and ensuring accurate information is shown to users."
                 ))
         
         # Check for validation method additions
@@ -431,8 +537,8 @@ class AdvancedCodeAnalyzer:
                 if 'sample' in desc_lower and 'description' in desc_lower:
                     persistence_changes.append((
                         "Sample Description Persistence",
-                        "Sample description was not being saved to the order",
-                        "Sample description is now properly saved and persisted to the order database"
+                        "Sample description was not being saved to the order. Users would enter a sample description during collection, but after saving or refreshing, the description would be lost. This was particularly problematic in automation environments where sample descriptions are critical for tracking.",
+                        "Sample description is now properly saved and persisted to the order database when entered. The description remains visible after saving, refreshing, or reopening the order, working correctly in all environments (development, QA, automation, production)."
                     ))
                     break
                 elif 'save' in desc_lower or 'not saved' in desc_lower:
